@@ -1,0 +1,300 @@
+---
+title: "Allgemeine Aufgaben – Gruppe 30"
+author: "Gruppe 30"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+```
+
+```{r pakete}
+# Benötigte Pakete laden
+library(data.table)   # schnelles Einlesen und Verarbeiten großer Datensätze
+library(dplyr)        # Datentransformation
+library(lubridate)    # Datumsverarbeitung
+library(plotly)       # interaktive Visualisierungen
+library(knitr)        # Tabellendarstellung
+library(kableExtra)   # erweiterte Tabellenformatierung
+```
+
+# Aufgabe 1: Logistikverzug Komponente K7
+
+## Datensätze einlesen und zusammenführen
+
+```{r aufgabe1-import}
+# Produktionsdaten von K7
+komp_k7 <- fread("Data/Logistikverzug/Komponente_K7.csv", showProgress = FALSE)
+
+# Wareneingangsdaten (Logistikverzug)
+logvz_k7 <- fread("Data/Logistikverzug/Logistikverzug_K7.csv", showProgress = FALSE)
+
+# Datumsformate konvertieren
+komp_k7[, Produktionsdatum := as.Date(Produktionsdatum)]
+logvz_k7[, Wareneingang   := as.Date(Wareneingang, format = "%d.%m.%Y")]
+
+# Datensätze über IDNummer zusammenführen
+# Neuer Datensatz "Logistikverzug" gemäß Aufgabenstellung
+Logistikverzug <- merge(
+  komp_k7[, .(IDNummer, Produktionsdatum)],
+  logvz_k7[, .(IDNummer, Wareneingang)],
+  by = "IDNummer"
+)
+
+cat("Zeilen im Logistikverzug-Datensatz:", nrow(Logistikverzug), "\n")
+head(Logistikverzug, 3)
+```
+
+## Warenausgangsdatum berechnen
+
+Gemäß Aufgabenstellung übergibt der Hersteller das Teil am **auf den Produktionstag folgenden Werktag** an die Logistikabteilung. Für die **Versandvorbereitung** wird ein weiterer Werktag benötigt. Das Warenausgangsdatum liegt damit **2 Werktage** nach dem Produktionsdatum, wobei Wochenenden übersprungen werden.
+
+```{r aufgabe1-warenausgang}
+# Hilfsfunktion: addiert n Werktage zu einem Datum
+add_workdays <- function(date, n) {
+  result <- date
+  added  <- 0L
+  while (added < n) {
+    result <- result + 1
+    # Wochentag: 1=Montag ... 7=Sonntag (lubridate, week_start=1)
+    if (wday(result, week_start = 1) <= 5L) added <- added + 1L
+  }
+  result
+}
+
+# Vektorisierte Version
+add_workdays_vec <- Vectorize(add_workdays)
+
+# Warenausgangsdatum = Produktionsdatum + 2 Werktage
+Logistikverzug[, Warenausgang := as.Date(
+  add_workdays_vec(Produktionsdatum, 2)
+)]
+
+# Logistikverzug in Werktagen = Wareneingang - Warenausgang (Kalendertage)
+Logistikverzug[, Verzug_Tage := as.integer(Wareneingang - Warenausgang)]
+
+head(Logistikverzug, 5)
+```
+
+## Verteilung des Logistikverzugs
+
+### Statistische Kennzahlen
+
+```{r aufgabe1-stats}
+# Mindest-, Höchst- und Mittelwert
+min_verzug  <- min(Logistikverzug$Verzug_Tage,  na.rm = TRUE)
+max_verzug  <- max(Logistikverzug$Verzug_Tage,  na.rm = TRUE)
+mean_verzug <- mean(Logistikverzug$Verzug_Tage, na.rm = TRUE)
+
+cat("Minimaler Logistikverzug:", min_verzug,           "Tage\n")
+cat("Maximaler Logistikverzug:", max_verzug,           "Tage\n")
+cat("Mittlerer Logistikverzug:", round(mean_verzug, 2),"Tage\n")
+```
+
+**(b)** Die **minimale** Zeit zwischen Warenausgang und Wareneingang beträgt **`r min_verzug` Tage**, die **maximale** Zeit **`r max_verzug` Tage**.
+
+**(c)** Der **Mittelwert** des Logistikverzugs beträgt **`r round(mean_verzug, 2)` Tage**.
+
+### Verteilungsform und Begründung
+
+**(a)** Das Histogramm zeigt eine **rechtsschiefe Verteilung**: Die meisten Verzüge sind kurz (1–5 Tage), während längere Verzüge seltener auftreten (langer rechter Schwanz). 
+
+Für solche nicht-negativen Wartezeiten eignet sich eine **Exponentialverteilung** oder **Gammaverteilung** als theoretisches Modell, da diese:
+- nur positive Werte annehmen können (Verzug ≥ 0)
+- rechtsschief sind (kurze Verzüge häufig, lange selten)
+- Wartezeiten zwischen Ereignissen gut modellieren
+
+Eine Normalverteilung scheidet aus, da die Daten nicht symmetrisch sind und keine negativen Werte vorkommen dürfen.
+
+### Visualisierung mit Plotly
+
+**(d)**
+
+```{r aufgabe1-plotly}
+# Interaktives Histogramm mit Plotly
+plot_ly(
+  data = Logistikverzug,
+  x    = ~Verzug_Tage,
+  type = "histogram",
+  nbinsx = 40,
+  marker = list(
+    color = "#003366",
+    line  = list(color = "white", width = 0.5)
+  )
+) %>%
+  layout(
+    title = list(
+      text = "Verteilung des Logistikverzugs – Komponente K7",
+      font = list(size = 16)
+    ),
+    xaxis = list(title = "Verzug in Tagen"),
+    yaxis = list(title = "Häufigkeit"),
+    bargap = 0.05
+  )
+```
+
+# Aufgabe 2: Datenbankkonzept
+
+**Warum ist es sinnvoll, Daten in separaten Dateien/Tabellen abzulegen?**
+
+1. **Vermeidung von Datenredundanz**: Jede Information wird nur einmal gespeichert. Beispiel: Die Adresse eines Lieferanten muss nicht bei jedem Einzelteil wiederholt werden, sondern wird einmalig in einer Lieferantentabelle abgelegt und per Fremdschlüssel referenziert.
+
+2. **Sicherstellung der Datenintegrität**: Änderungen müssen nur an einer Stelle vorgenommen werden. Wenn ein Hersteller seinen Namen ändert, wird er einmalig in der Herstellertabelle aktualisiert – inkonsistente Einträge in einer Riesentabelle werden vermieden.
+
+3. **Effizienz bei Abfragen**: Kleinere, thematisch fokussierte Tabellen können schneller durchsucht werden. Datenbankindizes greifen effizienter, da weniger Spalten und Zeilen pro Tabelle durchsucht werden müssen.
+
+4. **Bessere Wartbarkeit und Erweiterbarkeit**: Neue Entitäten (z. B. ein neuer Fahrzeugtyp) können durch Hinzufügen einer neuen Tabelle ergänzt werden, ohne bestehende Strukturen zu verändern. Die logische Trennung macht das System übersichtlicher und leichter zu warten.
+
+**Wie nennt sich das zugrundeliegende Datenbankkonzept?**
+
+Das zugrundeliegende Konzept ist das **Relationale Datenbankmodell** (Edgar F. Codd, 1970). Die Technik, Daten so zu strukturieren, dass Redundanzen minimiert und Anomalien vermieden werden, heißt **Normalisierung**.
+
+# Aufgabe 3: K7-Komponenten in Wehr, Landkreis Waldshut
+
+```{r aufgabe3}
+# Bestandteile aller Fahrzeuge laden und kombinieren
+bom_files <- file.path("Data/Fahrzeug", c(
+  "Bestandteile_Fahrzeuge_OEM1_Typ11.csv",
+  "Bestandteile_Fahrzeuge_OEM1_Typ12.csv",
+  "Bestandteile_Fahrzeuge_OEM2_Typ21.csv",
+  "Bestandteile_Fahrzeuge_OEM2_Typ22.csv"
+))
+
+# Einlesen mit automatischer Trennzeichenerkennung
+bom_list <- lapply(bom_files, function(fp) {
+  dt <- fread(fp, showProgress = FALSE)
+  # Spaltennamen bereinigen (BOM, Anführungszeichen, Leerzeichen)
+  setnames(dt, trimws(gsub('"|\uFEFF', '', names(dt))))
+  dt
+})
+all_bom <- rbindlist(bom_list, fill = TRUE)
+
+# ID_Fahrzeug-Spalte identifizieren
+fzg_col <- grep("ID.?Fahrzeug", names(all_bom), ignore.case = TRUE, value = TRUE)[1]
+setnames(all_bom, fzg_col, "ID_Fahrzeug")
+
+# Karosserie-Spalte identifizieren
+kar_col <- grep("ID.?Karosserie", names(all_bom), ignore.case = TRUE, value = TRUE)[1]
+setnames(all_bom, kar_col, "ID_Karosserie")
+
+# K7-Komponenten filtern
+k7_bom <- all_bom[startsWith(trimws(as.character(ID_Karosserie)), "K7")]
+cat("Fahrzeuge mit K7-Karosserie:", nrow(k7_bom), "\n")
+
+# Zulassungen laden
+zul <- fread("Data/Zulassungen/Zulassungen_alle_Fahrzeuge.csv", showProgress = FALSE)
+setnames(zul, c("V1", "IDNummer", "Gemeinden", "Zulassung"))
+zul[, Gemeinden := toupper(trimws(Gemeinden))]
+
+# Geodaten laden
+geo <- fread("Data/Geodaten/Geodaten_Gemeinden_v1.2_2017-08-22_TrR.csv",
+             showProgress = FALSE)
+setnames(geo, c("V1", "X", "Postleitzahl", "Gemeinde", "Laengengrad", "Breitengrad"))
+geo[, Gemeinde := toupper(trimws(Gemeinde))]
+
+# Join: K7-Fahrzeuge -> Zulassungen
+k7_zul <- merge(
+  k7_bom[, .(ID_Fahrzeug, ID_Karosserie)],
+  zul[, .(IDNummer, Gemeinden, Zulassung)],
+  by.x = "ID_Fahrzeug",
+  by.y = "IDNummer"
+)
+
+# Auf "WEHR" filtern
+k7_wehr <- k7_zul[Gemeinden == "WEHR"]
+
+cat("\nAnzahl K7-Komponenten in Fahrzeugen, die in Wehr zugelassen wurden:",
+    nrow(k7_wehr), "\n")
+```
+
+**Ergebnis:** In Wehr, Landkreis Waldshut, wurden **`r nrow(k7_wehr)`** Fahrzeuge mit K7-Karosseriebauteilen zugelassen.
+
+# Aufgabe 4: Datentypen der Zulassungstabelle
+
+```{r aufgabe4}
+# Zulassungstabelle frisch laden (ohne abgeleitete Spalten)
+zul_check <- fread("Data/Zulassungen/Zulassungen_alle_Fahrzeuge.csv",
+                   showProgress = FALSE)
+setnames(zul_check, c("V1", "IDNummer", "Gemeinden", "Zulassung"))
+zul_check[, Zulassung := as.Date(Zulassung)]
+str(zul_check)
+```
+
+| Attribut | R-Datentyp | Beschreibung |
+|----------|-----------|--------------|
+| V1 / Zeilennummer | integer | Laufende Nummer |
+| IDNummer | character | Fahrzeug-ID (eindeutiger Bezeichner) |
+| Gemeinden | character | Name der Zulassungsgemeinde |
+| Zulassung | Date | Datum der Fahrzeugzulassung |
+
+```{r aufgabe4-str}
+# Strukturübersicht zur Verifikation
+str(zul)
+```
+
+# Aufgabe 5: Veröffentlichung der Applikation
+
+**Warum ist es sinnvoll, Datensätze auf einer Server-Datenbank abzulegen?**
+
+1. **Zentrale Datenhaltung und Konsistenz**: Alle Nutzer greifen auf dieselbe, aktuelle Datenquelle zu. Änderungen an den Daten sind sofort für alle sichtbar, ohne dass jeder Nutzer eine lokale Kopie aktualisieren muss.
+
+2. **Skalierbarkeit und Performance**: Datenbankserver sind für den gleichzeitigen Zugriff vieler Nutzer optimiert. Sie können horizontal (mehr Server) oder vertikal (stärkere Hardware) skaliert werden – eine lokale CSV-Datei kann dies nicht leisten.
+
+**Warum können Datensätze nicht auf dem persönlichen Computer abgelegt werden?**
+
+1. **Verfügbarkeit**: Ein persönlicher Computer ist nicht rund um die Uhr eingeschaltet und verfügbar. Jede Unterbrechung (Schlafmodus, Neustart, Stromausfall) macht die Applikation für alle Nutzer unzugänglich.
+
+2. **Sicherheit**: Ein Heimrechner ist nicht für den öffentlichen Zugriff konfiguriert und bietet keinen ausreichenden Schutz vor unbefugtem Zugriff, Datenverlust oder Cyberangriffen.
+
+**Einfache Möglichkeit, die Applikation dem Kundenkreis zugänglich zu machen:**
+
+Die einfachste Möglichkeit ist die Veröffentlichung über **[shinyapps.io](https://www.shinyapps.io/)** – ein Cloud-Dienst speziell für Shiny-Applikationen. Die App kann direkt aus RStudio hochgeladen werden (`rsconnect::deployApp()`), ohne eigene Serverinfrastruktur. Der Dienst übernimmt Hosting, Sicherheit und Skalierung automatisch.
+
+# Aufgabe 6: Unfallermittlung
+
+```{r aufgabe6}
+# Gesuchte Karosseriebauteilnummer
+gesuchte_id <- "K7-114-1142-31"
+
+# Fahrzeug mit dieser Karosserie-ID finden
+treffer <- all_bom[trimws(as.character(ID_Karosserie)) == gesuchte_id,
+                   .(ID_Fahrzeug, ID_Karosserie)]
+
+cat("Fahrzeug-ID mit Karosserie", gesuchte_id, ":\n")
+print(treffer)
+
+# Zulassungsort ermitteln
+ergebnis <- merge(
+  treffer,
+  zul[, .(IDNummer, Gemeinden, Zulassung)],
+  by.x = "ID_Fahrzeug",
+  by.y = "IDNummer"
+)
+
+# Postleitzahl hinzufügen
+ergebnis <- merge(
+  ergebnis,
+  geo[, .(Gemeinde, Postleitzahl)],
+  by.x = "Gemeinden",
+  by.y = "Gemeinde",
+  all.x = TRUE
+)
+
+cat("\nDas Fahrzeug mit Karosseriebauteil '", gesuchte_id,
+    "' wurde zugelassen in:\n", sep = "")
+print(ergebnis[, .(ID_Fahrzeug, Gemeinden, Postleitzahl, Zulassung)])
+```
+
+**Ergebnis:** Das gesuchte Fahrzeug wurde in **`r if(nrow(ergebnis)>0) ergebnis$Gemeinden[1] else "unbekannt"`** zugelassen.

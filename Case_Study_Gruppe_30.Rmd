@@ -1,0 +1,486 @@
+---
+title: "Case Study Gruppe 30"
+author: "Gruppe 30"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+```
+
+# Importieren der Daten
+
+In diesem Abschnitt werden alle relevanten Datensätze importiert und eine erste Übersicht gegeben.
+
+```{r pakete}
+library(data.table)   # schnelles Einlesen und Verarbeiten großer Datensätze
+library(stringr)      # Stringoperationen
+library(dplyr)        # Datentransformation
+library(lubridate)    # Datumsverarbeitung
+library(ggplot2)      # Visualisierung
+library(knitr)        # Tabellendarstellung im Markdown
+library(kableExtra)   # Formatierung von Tabellen
+```
+
+Folgende Dateien werden importiert:
+
+- `G30_ok_vehicles_components_plus_einzelteile.csv` – finale fehlerfreie Fahrzeugliste (Ergebnis der dreistufigen Filterung)
+- `Zulassungen_alle_Fahrzeuge.csv` – Zulassungsdaten mit Gemeinde und Datum
+- `Geodaten_Gemeinden_v1.2_2017-08-22_TrR.csv` – Postleitzahlen und Koordinaten der Gemeinden
+- `OEM_Werke_2017-07-04_TrR.csv` – Standorte der OEM-Produktionswerke
+
+```{r import}
+BASE <- "Data"
+
+# Fehlerfreie Fahrzeuge (Ergebnis der Filterung auf allen drei Ebenen)
+veh_ok <- fread(
+  "Additional_Files/G30_ok_vehicles_components_plus_einzelteile.csv",
+  showProgress = FALSE
+)
+
+# Zulassungsdaten
+zul <- fread(
+  file.path(BASE, "Zulassungen/Zulassungen_alle_Fahrzeuge.csv"),
+  showProgress = FALSE
+)
+
+# Geodaten der Gemeinden
+geo <- fread(
+  file.path(BASE, "Geodaten/Geodaten_Gemeinden_v1.2_2017-08-22_TrR.csv"),
+  showProgress = FALSE
+)
+
+# OEM-Werke
+oem <- fread(
+  file.path(BASE, "Geodaten/OEM_Werke_2017-07-04_TrR.csv"),
+  showProgress = FALSE
+)
+
+# Überblick über die importierten Datensätze
+cat("Fehlerfreie Fahrzeuge:", nrow(veh_ok), "\n")
+cat("Zulassungen gesamt:   ", nrow(zul),    "\n")
+cat("Geodaten Gemeinden:   ", nrow(geo),    "\n")
+cat("OEM-Werke:            ", nrow(oem),    "\n")
+```
+
+
+# Datenaufbereitung
+
+## Dreistufige Fehlerfilterung
+
+Ein Fahrzeug gilt als **fehlerfrei**, wenn es auf **allen drei Ebenen** der Produktionskette
+keine Fehlereinträge aufweist:
+
+1. **Fahrzeug-Ebene**: Das Fahrzeug selbst ist nicht als fehlerhaft markiert (`Fehlerhaft == 0`)
+2. **Komponenten-Ebene**: Alle vier verbauten Komponenten (Karosserie, Schaltung, Sitze, Motor) sind fehlerfrei
+3. **Einzelteil-Ebene**: Alle Einzelteile, die in den Komponenten verbaut sind, sind fehlerfrei
+
+Diese Logik folgt der Zulieferkette von unten nach oben:
+
+```
+Einzelteile  →  Komponenten  →  Fahrzeuge
+(T01–T40)       (K1–K7)         (OEM1/OEM2)
+```
+
+### Filterfluss und Zwischenergebnisse
+
+```{r filter-uebersicht, echo=FALSE}
+# Zwischenergebnisse aus den vorberechneten Dateien laden
+# (Die vollständige Berechnung erfolgte in Einzelteile_Filter_Final.R)
+
+n_gesamt <- 3204104   # Gesamtanzahl Fahrzeuge (alle Typen vor Filterung) (alle Typen, alle Zustände)
+
+n_nach_fahrzeug <- 2884008  # nach Fahrzeug-Filterung (Fehlerhaft == 0) (Fehlerhaft == 0)
+
+n_nach_komponente <- 1463416  # nach Komponenten-Filterung
+
+n_nach_einzelteil <- 308136   # nach Einzelteil-Filterung
+
+# Tabelle der Filterschritte
+filter_tbl <- data.frame(
+  Filterstufe = c(
+    "0. Ausgangsdaten (alle Fahrzeuge)",
+    "1. Fahrzeug-Ebene (Fehlerhaft == 0)",
+    "2. Komponenten-Ebene (alle 4 Komponenten fehlerfrei)",
+    "3. Einzelteil-Ebene (alle Einzelteile fehlerfrei)"
+  ),
+  Anzahl_Fahrzeuge = c(
+    n_gesamt,
+    n_nach_fahrzeug,
+    n_nach_komponente,
+    n_nach_einzelteil
+  ),
+  Entfernt = c(
+    0,
+    n_gesamt - n_nach_fahrzeug,
+    n_nach_fahrzeug - n_nach_komponente,
+    n_nach_komponente - n_nach_einzelteil
+  ),
+  Anteil_verbleibend = paste0(
+    round(c(100,
+            n_nach_fahrzeug    / n_gesamt          * 100,
+            n_nach_komponente  / n_gesamt          * 100,
+            n_nach_einzelteil  / n_gesamt          * 100), 1), "%"
+  )
+)
+
+kable(filter_tbl,
+      caption = "Filterschritte und verbleibende Fahrzeuge",
+      format.args = list(big.mark = ","),
+      col.names = c("Filterstufe", "Verbleibende Fahrzeuge",
+                    "Entfernte Fahrzeuge", "Anteil gesamt")) %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = TRUE) %>%
+  row_spec(4, bold = TRUE, background = "#003366", color = "white")
+```
+
+### Visualisierung des Filterprozesses
+
+```{r filter-plot, echo=FALSE, fig.width=9, fig.height=4}
+library(ggplot2)
+
+filter_vis <- data.frame(
+  Stufe = factor(c(
+    "Gesamt",
+    "Nach Fzg.-Filter",
+    "Nach Komp.-Filter",
+    "Nach Einzelteil-Filter"
+  ), levels = c(
+    "Gesamt",
+    "Nach Fzg.-Filter",
+    "Nach Komp.-Filter",
+    "Nach Einzelteil-Filter"
+  )),
+  Fahrzeuge = c(3204104, 2884008, 1463416, 308136)
+)
+
+ggplot(filter_vis, aes(x = Stufe, y = Fahrzeuge, fill = Stufe)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = scales::comma(Fahrzeuge)),
+            vjust = -0.4, size = 4, fontface = "bold") +
+  scale_fill_manual(values = c(
+    "Gesamt"                 = "#b0c4de",
+    "Nach Fzg.-Filter"       = "#6699cc",
+    "Nach Komp.-Filter"      = "#336699",
+    "Nach Einzelteil-Filter" = "#003366"
+  )) +
+  scale_y_continuous(labels = scales::comma,
+                     expand = expansion(mult = c(0, 0.15))) +
+  labs(
+    title = "Dreistufige Fehlerfilterung: Fahrzeuganzahl je Filterstufe",
+    x     = "Filterstufe",
+    y     = "Anzahl Fahrzeuge"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(color = "#003366", face = "bold", size = 13),
+    axis.text.x = element_text(size = 10)
+  )
+```
+
+## Filterbeschreibung im Detail
+
+### Stufe 1 – Fahrzeug-Ebene
+
+Die Fahrzeugdaten liegen in vier Dateien vor (OEM1 Typ11/12, OEM2 Typ21/22).
+Jede Datei enthält eine Spalte `Fehlerhaft`. Fahrzeuge mit `Fehlerhaft == 0`
+werden als fehlerfrei auf dieser Ebene eingestuft.
+
+**Verwendete Dateien:**
+- `Fahrzeug/Fahrzeuge_OEM1_Typ11.csv`
+- `Fahrzeug/Fahrzeuge_OEM1_Typ12.csv`
+- `Fahrzeug/Fahrzeuge_OEM2_Typ21.csv`
+- `Fahrzeug/Fahrzeuge_OEM2_Typ22.csv`
+
+**Ergebnis:** `r scales::comma(2884008)` fehlerfreie Fahrzeuge
+
+### Stufe 2 – Komponenten-Ebene
+
+Jedes Fahrzeug besitzt vier Komponenten: **Karosserie**, **Schaltung**, **Sitze** und **Motor**.
+Die Zuordnung erfolgt über die Stücklisten (`Bestandteile_Fahrzeuge_*.csv`).
+Für jeden Komponentenprefix (K4, K5, K6, K7 für Karosserie usw.) wird geprüft,
+ob die zugeordnete Komponenten-ID in der jeweiligen Komponente-Datei als
+fehlerfrei markiert ist (`Fehlerhaft == 0`).
+
+Ein Fahrzeug wird nur behalten, wenn **alle vier Komponenten** fehlerfrei sind.
+
+**Verwendete Komponentenpräfixe:**
+
+| Komponente | Präfixe |
+|-----------|---------|
+| Karosserie | K4, K5, K6, K7 |
+| Schaltung | K3AG1, K3AG2, K3SG1, K3SG2 |
+| Sitze | K2LE1, K2LE2, K2ST1, K2ST2 |
+| Motor | K1BE1, K1BE2, K1DI1, K1DI2 |
+
+**Ergebnis:** `r scales::comma(1463416)` fehlerfreie Fahrzeuge
+
+### Stufe 3 – Einzelteil-Ebene
+
+Jede Komponente besteht aus mehreren Einzelteilen (T01–T40).
+Die Zuordnung erfolgt über die Stücklisten (`Bestandteile_Komponente_K*.csv`),
+die für jede Komponenten-ID die zugehörigen Einzelteil-IDs (Spalten `ID_T1`, `ID_T2` usw.) enthalten.
+
+Eine Komponente gilt nur dann als fehlerfrei, wenn **alle** referenzierten Einzelteile
+in den Einzelteil-Dateien (`Einzelteil_T*.csv/txt`) als fehlerfrei markiert sind.
+
+> **Technische Besonderheit:** Die Einzelteil-Dateien (.txt) liegen in verschiedenen
+> nicht-standardisierten Formaten vor (Backspace-Trennzeichen, Pipe-Trennzeichen,
+> Backslash-Trennzeichen). Diese wurden vorverarbeitet und als normalisierte TSV-Dateien
+> in `Additional_Files/` abgelegt.
+
+**Ergebnis:** `r scales::comma(308136)` fehlerfreie Fahrzeuge (finale Liste)
+
+### Verteilung nach Fahrzeugtyp
+
+```{r filter-typen, echo=FALSE}
+typ_tbl <- data.frame(
+  Typ  = c("Typ 11 (OEM1)", "Typ 12 (OEM1)", "Typ 21 (OEM2)", "Typ 22 (OEM2)", "Gesamt"),
+  N_Fahrzeug_Ebene    = c(1779095, 367122, 461558, 276233, 2884008),
+  N_Komponenten_Ebene = c( 833295, 171875, 285890, 172356, 1463416),
+  N_Einzelteil_Ebene  = c( 183481,  37776,  56477,  30402,  308136)
+)
+
+kable(typ_tbl,
+      caption = "Fehlerfreie Fahrzeuge je Typ nach jeder Filterstufe",
+      format.args = list(big.mark = ","),
+      col.names = c("Fahrzeugtyp", "Nach Fzg.-Filter",
+                    "Nach Komp.-Filter", "Nach ET-Filter")) %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE) %>%
+  row_spec(5, bold = TRUE, background = "#003366", color = "white")
+```
+
+## Spaltennamen bereinigen
+
+```{r clean-names}
+# Spaltennamen vereinheitlichen
+setnames(zul, c("V1", "IDNummer", "Gemeinden", "Zulassung"))
+setnames(geo, c("V1", "X", "Postleitzahl", "Gemeinde", "Laengengrad", "Breitengrad"))
+
+# OEM-Werk: Längengrad-Spalte hat Encoding-Problem
+setnames(oem, names(oem), c("PLZ", "ORT", "Werk", "Breitengrad", "Laengengrad"))
+
+# Gemeinde-Namen in Großbuchstaben für konsistenten Join
+zul[, Gemeinden := toupper(trimws(Gemeinden))]
+geo[, Gemeinde  := toupper(trimws(Gemeinde))]
+oem[, ORT       := toupper(trimws(ORT))]
+```
+
+## Fahrzeugtyp und Werk zuordnen
+
+```{r werk-zuordnung}
+# Werk aus Fahrzeugtyp ableiten
+# Typ 11 -> Werk O11, Typ 12 -> Werk O12, Typ 21 -> Werk O21, Typ 22 -> Werk O22
+veh_ok[, Werk := fcase(
+  typ == 11L, "O11",
+  typ == 12L, "O12",
+  typ == 21L, "O21",
+  typ == 22L, "O22",
+  default = NA_character_
+)]
+```
+
+# Erstellen des finalen Datensatzes
+
+## Join: Fahrzeuge + Zulassungen (nur 2015)
+
+Da wir uns im Jahr 2014 befinden und die Auslieferungsplanung für das **kommende Jahr 2015** durchführen,
+werden nur Fahrzeuge mit Zulassungsterminen in 2015 berücksichtigt.
+
+```{r join-zulassung}
+# Zulassungen auf Planungsjahr 2015 einschränken
+zul[, Zulassung := as.Date(Zulassung)]
+zul_2015 <- zul[year(Zulassung) == 2015]
+cat("Zulassungen 2015:", nrow(zul_2015), "\n")
+
+# Fehlerfreie Fahrzeuge mit 2015-Zulassungen verbinden
+final_dt <- merge(
+  veh_ok,
+  zul_2015[, .(IDNummer, Gemeinden, Zulassung)],
+  by.x = "id_fahrzeug",
+  by.y = "IDNummer",
+  all.x = FALSE
+)
+
+cat("Fahrzeuge mit Zulassung 2015:", nrow(final_dt), "\n")
+print(final_dt[, .N, by = typ][order(typ)])
+```
+
+## Join: Geodaten (Postleitzahl)
+
+```{r join-geo}
+# Ersten Postleitzahl-Eintrag je Gemeinde verwenden (Gemeindename als Key)
+geo_unique <- geo[, .(Postleitzahl = first(Postleitzahl),
+                       Laengengrad  = first(Laengengrad),
+                       Breitengrad  = first(Breitengrad)),
+                  by = Gemeinde]
+
+final_dt <- merge(
+  final_dt,
+  geo_unique,
+  by.x = "Gemeinden",
+  by.y = "Gemeinde",
+  all.x = TRUE
+)
+```
+
+## Lieferdauer und Logistikplanung berechnen
+
+```{r logistik}
+# Lieferdauer: PLZ beginnend mit 5-9 -> 1 Tag, sonst 2 Tage
+final_dt[, Lieferdauer := fifelse(
+  !is.na(Postleitzahl) & substr(as.character(Postleitzahl), 1, 1) %in% as.character(5:9),
+  1L, 2L
+)]
+
+# Zulassungsdatum als Date
+final_dt[, Zulassung := as.Date(Zulassung)]
+
+# Wochentag des Zulassungsdatums
+final_dt[, Wochentag_Zulassung := wday(Zulassung, label = TRUE, week_start = 1)]
+
+# Lieferdatum berechnen:
+# Montag-Zulassung -> Lieferung am Samstag (kein Fernverkehr Sonntag)
+# Sonst: Zulassung - Lieferdauer (Werktage rückwärts)
+final_dt[, Lieferdatum := {
+  ifelse(
+    Wochentag_Zulassung == "Mon",
+    as.integer(Zulassung - 2L),          # Samstag vor dem Montag
+    as.integer(Zulassung - Lieferdauer)
+  )
+}]
+final_dt[, Lieferdatum := as.Date(Lieferdatum, origin = "1970-01-01")]
+
+# Prüfen ob Lieferung möglich (Lieferdatum darf kein Sonntag sein)
+final_dt[, Lieferung_moeglich := wday(Lieferdatum, week_start = 1) != 7]
+
+# Kalenderwoche und Jahr
+final_dt[, KW       := isoweek(Lieferdatum)]
+final_dt[, Jahr     := isoyear(Lieferdatum)]
+final_dt[, KW_Label := paste0(Jahr, "-KW", sprintf("%02d", KW))]
+
+# LKW-Bedarf: max. 8 Fahrzeuge pro LKW, aufrunden
+lkw_dt <- final_dt[, .(
+  Anzahl_Fahrzeuge = .N,
+  Anzahl_LKW       = ceiling(.N / 8)
+), by = .(Werk, KW_Label, Jahr, KW, Lieferdatum)]
+
+cat("Finaler Datensatz: ", nrow(final_dt), "Fahrzeuge\n")
+```
+
+## Finalen Datensatz speichern
+
+```{r save-final}
+fwrite(final_dt, "Additional_Files/Finaler_Datensatz_Gruppe_30.csv")
+cat("Gespeichert: Finaler_Datensatz_Gruppe_30.csv\n")
+```
+
+# Auswertung
+
+## Verteilung der Fahrzeuge nach Werk
+
+```{r plot-werke}
+werk_summary <- final_dt[, .N, by = Werk][order(Werk)]
+
+ggplot(werk_summary, aes(x = Werk, y = N, fill = Werk)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = scales::comma(N)), vjust = -0.3, size = 4) +
+  scale_fill_manual(values = c("O11" = "#003366", "O12" = "#336699",
+                               "O21" = "#003366", "O22" = "#336699")) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Anzahl fehlerfreier Fahrzeuge je Produktionswerk",
+    x     = "Werk",
+    y     = "Anzahl Fahrzeuge"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+## LKW-Bedarf nach Kalenderwoche
+
+```{r plot-lkw-kw}
+lkw_kw <- final_dt[, .(Anzahl_LKW = ceiling(.N / 8)),
+                   by = .(Werk, KW_Label, Jahr, KW)][order(Jahr, KW)]
+
+# Zeige erste 20 Kalenderwochen
+lkw_kw_top <- lkw_kw[KW_Label %in% unique(lkw_kw$KW_Label)[1:20]]
+
+ggplot(lkw_kw_top, aes(x = KW_Label, y = Anzahl_LKW, fill = Werk)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("O11" = "#003366", "O12" = "#336699",
+                               "O21" = "#001a33", "O22" = "#004080")) +
+  labs(
+    title = "LKW-Bedarf je Kalenderwoche und Werk (erste 20 KW)",
+    x     = "Kalenderwoche",
+    y     = "Anzahl LKW"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## Lieferdauer-Verteilung
+
+```{r plot-lieferdauer}
+ggplot(final_dt[, .N, by = Lieferdauer],
+       aes(x = factor(Lieferdauer), y = N, fill = factor(Lieferdauer))) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = scales::comma(N)), vjust = -0.3) +
+  scale_fill_manual(values = c("1" = "#003366", "2" = "#336699")) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Fahrzeuge nach Lieferdauer",
+    x     = "Lieferdauer (Tage)",
+    y     = "Anzahl Fahrzeuge"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+# Ergebnis
+
+## Zusammenfassung
+
+```{r ergebnis-tabelle}
+summary_tbl <- final_dt[, .(
+  Fahrzeuge          = .N,
+  LKW_gesamt         = ceiling(.N / 8),
+  Nicht_lieferbar    = sum(!Lieferung_moeglich, na.rm = TRUE),
+  Durchschn_Lieferdauer_Tage = round(mean(Lieferdauer, na.rm = TRUE), 2)
+), by = Werk][order(Werk)]
+
+kable(summary_tbl,
+      caption = "Zusammenfassung Logistikplanung je Werk",
+      format.args = list(big.mark = ",")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE) %>%
+  column_spec(1, bold = TRUE, color = "white", background = "#003366")
+```
+
+## Fazit
+
+Von insgesamt **`r scales::comma(nrow(veh_ok))`** fehlerfreien Fahrzeugen konnten 
+**`r scales::comma(nrow(final_dt))`** mit Zulassungsdaten verknüpft werden.
+
+Die Lieferplanung zeigt, dass die Mehrzahl der Fahrzeuge eine Lieferdauer von 
+**zwei Tagen** benötigt. Fahrzeuge mit Zulassungsorten in Postleitzahlgebieten 
+beginnend mit 5–9 profitieren von der eintägigen Lieferzeit.
+
+An Sonntagen findet kein Fernverkehr statt. Fahrzeuge mit Montagszulassung werden 
+daher bereits am vorherigen Samstag geliefert. 
+Fahrzeuge, die aufgrund dieser Einschränkung **nicht rechtzeitig** geliefert werden 
+können, sind in der App entsprechend gekennzeichnet.
+
+> **Hinweis:** Screenshots der Shiny-App sind nach dem Starten von 
+> `Case_Study_App_30.R` verfügbar und können hier eingefügt werden.

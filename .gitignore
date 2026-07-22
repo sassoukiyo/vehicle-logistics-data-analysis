@@ -1,0 +1,18 @@
+# Large raw / processed data — NOT distributed (multi-GB, exceeds GitHub limits)
+Data/
+Additional_Files/
+*.tsv
+
+# R / RStudio session files
+.Rproj.user/
+.Rhistory
+.RData
+.Rapp.history
+.Ruserdata/
+
+# Render / test artifacts
+test_render_files/
+render_case_study.log
+
+# macOS
+.DS_Store
